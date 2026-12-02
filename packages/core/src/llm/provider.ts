@@ -656,6 +656,32 @@ function providerHttpStatus(error: unknown): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
+const STATUS_PREFIX = /^(?:HTTP(?: error)?[: ]+|Request failed with status code )?[45]\d\d\b[\s:-]*/i;
+const MAX_UPSTREAM_DETAIL_CHARS = 600;
+
+/**
+ * 上游给的具体错因。优先取 SDK 错误上挂的 body（OpenAI SDK APIError.error），
+ * 否则取 message 去掉开头状态码后的剩余文字——native transport 是
+ * `new Error(await readErrorResponse(res))`，上游 body 只在 message 里。
+ */
+function upstreamErrorDetail(error: unknown): string {
+  let detail = "";
+  if (error && typeof error === "object") {
+    const bodyLike = (error as { error?: unknown; body?: unknown }).error ?? (error as { body?: unknown }).body;
+    if (bodyLike && typeof bodyLike === "object") {
+      const b = bodyLike as { reason?: string; message?: string; type?: string };
+      if (b.reason) detail = `${b.reason}${b.message ? `: ${b.message}` : ""}`;
+      else if (b.message) detail = b.type ? `${b.type}: ${b.message}` : b.message;
+    }
+  }
+  if (!detail) {
+    const message = error instanceof Error ? error.message : String(error ?? "");
+    detail = message.replace(STATUS_PREFIX, "").trim();
+    if (/^status code \(no body\)$/i.test(detail)) detail = "";
+  }
+  return detail.length > MAX_UPSTREAM_DETAIL_CHARS ? `${detail.slice(0, MAX_UPSTREAM_DETAIL_CHARS)}…` : detail;
+}
+
 function wrapLLMError(error: unknown, context?: { readonly baseUrl?: string; readonly model?: string; readonly service?: string }): Error {
   if (error instanceof LLMProviderRequestError || error instanceof PartialResponseError) return error;
   const status = providerHttpStatus(error);
@@ -665,20 +691,12 @@ function wrapLLMError(error: unknown, context?: { readonly baseUrl?: string; rea
     ? `\n  (baseUrl: ${context.baseUrl}, model: ${context.model})`
     : "";
 
+  const detail = status !== undefined ? upstreamErrorDetail(error) : "";
+  const detailLine = detail ? `上游详情：${detail}\n` : "";
+
   if (status === 400) {
-    // 抽上游 error body 的 message / reason / code（和下方 5xx 一致），让真实错因浮到用户面前
-    let detail = "";
-    if (error && typeof error === "object") {
-      const err = error as { error?: unknown; body?: unknown; message?: string };
-      const bodyLike = err.error ?? err.body;
-      if (bodyLike && typeof bodyLike === "object") {
-        const b = bodyLike as { reason?: string; message?: string; code?: number | string; type?: string };
-        if (b.message) detail = b.type ? `${b.type}: ${b.message}` : b.message;
-        else if (b.reason) detail = b.reason;
-      }
-    }
     return httpError(
-      `API 返回 400（请求参数错误）。${detail ? `上游详情：${detail}。\n` : ""}` +
+      `API 返回 400（请求参数错误）。\n${detailLine}` +
       `常见原因：\n` +
       `  1. temperature / max_tokens 超出模型约束（如 Moonshot kimi-k2.X 强制 temperature=1）\n` +
       `  2. 模型名称不正确或未上架\n` +
@@ -687,7 +705,7 @@ function wrapLLMError(error: unknown, context?: { readonly baseUrl?: string; rea
   }
   if (status === 403) {
     return httpError(
-      `API 返回 403 (请求被拒绝)。可能原因：\n` +
+      `API 返回 403 (请求被拒绝)。\n${detailLine}可能原因：\n` +
       `  1. API Key 无效或过期\n` +
       `  2. API 提供方的内容审查拦截了请求（公益/免费 API 常见）\n` +
       `  3. 账户余额不足\n` +
@@ -696,29 +714,19 @@ function wrapLLMError(error: unknown, context?: { readonly baseUrl?: string; rea
   }
   if (status === 401) {
     return httpError(
-      `API 返回 401 (未授权)。请检查 .env 中的 INKOS_LLM_API_KEY 是否正确。${ctxLine}`,
+      `API 返回 401 (未授权)。请检查 .env 中的 INKOS_LLM_API_KEY 是否正确。\n${detailLine}`.trimEnd() + ctxLine,
     );
   }
   if (status === 429) {
     return httpError(
-      `API 返回 429 (请求过多)。请稍后重试，或检查 API 配额。${ctxLine}`,
+      `API 返回 429 (请求过多)。请稍后重试，或检查 API 配额。\n${detailLine}`.trimEnd() + ctxLine,
     );
   }
   // R4 Bug 2: 5xx "status code (no body)" — 尝试从 OpenAI SDK APIError 里抽 body 给用户看具体原因
   // （如 PPIO 的 {"code":500,"reason":"MODEL_NOT_AVAILABLE","message":"model not available"}）
   if (status !== undefined && status >= 500 && msg.includes("status code") && msg.includes("no body")) {
-    let detail = "";
-    if (error && typeof error === "object") {
-      const err = error as { error?: unknown; body?: unknown; message?: string };
-      const bodyLike = err.error ?? err.body;
-      if (bodyLike && typeof bodyLike === "object") {
-        const b = bodyLike as { reason?: string; message?: string; code?: number | string };
-        if (b.reason) detail = `${b.reason}${b.message ? `: ${b.message}` : ""}`;
-        else if (b.message) detail = b.message;
-      }
-    }
     return httpError(
-      `API 返回 5xx（上游服务异常）。${detail ? `上游详情：${detail}。` : ""}\n` +
+      `API 返回 5xx（上游服务异常）。\n${detailLine}` +
       `可能原因：\n` +
       `  1. 模型在 /models 列表但 inference 未上架（如 PPIO 返回 MODEL_NOT_AVAILABLE）\n` +
       `  2. 服务端临时故障，稍后重试\n` +

@@ -226,6 +226,31 @@ describe("chatCompletion via pi-ai", () => {
     expect(error).toMatchObject({code:"LLM_PROVIDER_HTTP_503",cause:expect.any(Error)});
   });
 
+  it.each([
+    [429, "No deployments available for selected model, Try again in 5 seconds. cooldown_list=['4b403fd088b6']", "API 返回 429"],
+    [400, "Unsupported parameter: 'max_tokens'", "API 返回 400"],
+  ])("surfaces the upstream %s body from a custom openai-compatible gateway", async (status, upstream, headline) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: false,
+      status,
+      statusText: "error",
+      text: async () => JSON.stringify({ error: { message: upstream } }),
+    }));
+    const client = makeClient(0.7, {
+      service: "custom",
+      stream: false,
+      _piModel: { ...MOCK_PI_MODEL, provider: "openai", baseUrl: "http://127.0.0.1:4000/v1" },
+    });
+    try {
+      const error = await captureError(chatCompletion(client, "gateway-model", [{ role: "user", content: "ping" }], { retry: false }));
+      expect(error).toMatchObject({ code: `LLM_PROVIDER_HTTP_${status}` });
+      expect(error.message).toContain(headline);
+      expect(error.message).toContain(`上游详情：${upstream}`);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("preserves a response-header timeout and its original cause", async () => {
     const timedOut = Object.assign(new Error("Headers Timeout Error"), {code:"UND_ERR_HEADERS_TIMEOUT"});
     const failed = new TypeError("fetch failed",{cause:timedOut});
